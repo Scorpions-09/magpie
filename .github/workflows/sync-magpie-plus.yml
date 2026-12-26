@@ -1,8 +1,9 @@
-name: Sync magpie-plus
+name: Sync and release magpie-plus
 
 on:
   schedule:
-    - cron: '17 * * * *'
+    # Monday 08:17 in China (UTC+8).
+    - cron: '17 0 * * 1'
   workflow_dispatch:
 
 permissions:
@@ -22,6 +23,9 @@ jobs:
       base: ${{ steps.merge.outputs.base }}
       upstream: ${{ steps.merge.outputs.upstream }}
       tree: ${{ steps.merge.outputs.tree }}
+      commit: ${{ steps.merge.outputs.commit }}
+      timestamp: ${{ steps.merge.outputs.timestamp }}
+      sha256: ${{ steps.build.outputs.sha256 }}
     steps:
       - name: Prepare the merge without publishing it
         id: merge
@@ -45,7 +49,17 @@ jobs:
             exit 1
           }
           if git merge-base --is-ancestor "$upstream" "$base"; then
-            echo "Already up to date." >> "$GITHUB_STEP_SUMMARY"
+            # Recover a missing release on a retry, even if the branch was
+            # already pushed. A published build has its own commit-specific tag.
+            tag="plus-${base:0:12}"
+            existing=$(git ls-remote --refs origin "refs/tags/$tag")
+            if [[ -n "$existing" ]]; then
+              echo "Already up to date and tagged $tag." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            git checkout --quiet --detach "$base"
+            tree=$(git rev-parse "$base^{tree}")
+            printf 'changed=true\nbase=%s\nupstream=%s\ntree=%s\ncommit=%s\n' "$base" "$upstream" "$tree" "$base" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           git checkout --quiet --detach "$base"
@@ -63,7 +77,15 @@ jobs:
             exit 1
           fi
           tree=$(git write-tree)
-          printf 'changed=true\nbase=%s\nupstream=%s\ntree=%s\n' "$base" "$upstream" "$tree" >> "$GITHUB_OUTPUT"
+          # Reproduce the exact commit in both jobs so the EXE's VCS metadata,
+          # the pushed branch and the release tag all refer to the tested source.
+          timestamp=${VERIFIED_TIME:-$(date +%s)}
+          export GIT_AUTHOR_DATE="@$timestamp +0000" GIT_COMMITTER_DATE="@$timestamp +0000"
+          commit=$(git commit-tree "$tree" -p "$base" -p "$upstream" -m "Merge yetone/magpie@${upstream:0:12} into magpie-plus")
+          git merge --quit
+          git checkout --quiet --detach "$commit"
+          printf 'changed=true\nbase=%s\nupstream=%s\ntree=%s\ncommit=%s\ntimestamp=%s\n' \
+            "$base" "$upstream" "$tree" "$commit" "$timestamp" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-go@v5
         if: steps.merge.outputs.changed == 'true'
@@ -100,6 +122,7 @@ jobs:
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" node --test internal/gui/tests/signin-paste-codex.test.cjs
 
       - name: Build the isolated Windows edition
+        id: build
         if: steps.merge.outputs.changed == 'true'
         env:
           GOOS: windows
@@ -109,12 +132,26 @@ jobs:
           go build -mod=readonly -tags production,grpcnotrace \
             -ldflags '-s -w -H windowsgui -X github.com/yetone/magpie/internal/appdir.isolateCodex=1' \
             -o "$RUNNER_TEMP/magpie.exe" .
+          go version -m "$RUNNER_TEMP/magpie.exe" | tee "$RUNNER_TEMP/build-info"
+          grep -Fq "vcs.revision=$(git rev-parse HEAD)" "$RUNNER_TEMP/build-info"
+          grep -Fq 'vcs.modified=false' "$RUNNER_TEMP/build-info"
+          echo "sha256=$(sha256sum "$RUNNER_TEMP/magpie.exe" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Hand off the tested EXE for one day
+        if: steps.merge.outputs.changed == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-x64-${{ steps.merge.outputs.commit }}
+          path: ${{ runner.temp }}/magpie.exe
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
 
   publish:
     needs: verify
     if: needs.verify.outputs.changed == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
@@ -124,25 +161,74 @@ jobs:
         shell: bash
         env:
           VERIFIED_UPSTREAM: ${{ needs.verify.outputs.upstream }}
+          VERIFIED_TIME: ${{ needs.verify.outputs.timestamp }}
         run: *prepare
 
-      - name: Publish only the verified tree
+      - name: Download the tested EXE
+        uses: actions/download-artifact@v8
+        with:
+          name: windows-x64-${{ needs.verify.outputs.commit }}
+          path: ${{ runner.temp }}/release
+
+      - name: Verify the source and package the standalone and portable editions
         env:
-          GH_TOKEN: ${{ github.token }}
           BASE: ${{ needs.verify.outputs.base }}
           UPSTREAM: ${{ needs.verify.outputs.upstream }}
           TREE: ${{ needs.verify.outputs.tree }}
+          COMMIT: ${{ needs.verify.outputs.commit }}
+          SHA256: ${{ needs.verify.outputs.sha256 }}
           ACTUAL_BASE: ${{ steps.merge.outputs.base }}
           ACTUAL_UPSTREAM: ${{ steps.merge.outputs.upstream }}
           ACTUAL_TREE: ${{ steps.merge.outputs.tree }}
+          ACTUAL_COMMIT: ${{ steps.merge.outputs.commit }}
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "$BASE" != "$ACTUAL_BASE" || "$UPSTREAM" != "$ACTUAL_UPSTREAM" || "$TREE" != "$ACTUAL_TREE" ]]; then
+          if [[ "$BASE" != "$ACTUAL_BASE" || "$UPSTREAM" != "$ACTUAL_UPSTREAM" || "$TREE" != "$ACTUAL_TREE" || "$COMMIT" != "$ACTUAL_COMMIT" ]]; then
             echo "::error::Branches changed during testing. Retry on the next run."
             exit 1
           fi
-          commit=$(git commit-tree "$TREE" -p "$BASE" -p "$UPSTREAM" -m "Merge yetone/magpie@${UPSTREAM:0:12} into magpie-plus")
+          cd "$RUNNER_TEMP/release"
+          [[ -f magpie.exe && ! -L magpie.exe ]]
+          [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]]
+          echo "$SHA256  magpie.exe" | sha256sum --check
+          touch .portable
+          zip -q magpie-plus-windows-x64.zip magpie.exe .portable
+          sha256sum magpie.exe magpie-plus-windows-x64.zip > SHA256SUMS.txt
+
+      - name: Fast-forward magpie-plus and publish a GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ needs.verify.outputs.base }}
+          COMMIT: ${{ needs.verify.outputs.commit }}
+          UPSTREAM: ${{ needs.verify.outputs.upstream }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="plus-${COMMIT:0:12}"
           gh auth setup-git --hostname github.com
-          git push origin "$commit:refs/heads/magpie-plus"
-          echo "Published [$commit](https://github.com/Scorpions-09/magpie/commit/$commit)" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$COMMIT" != "$BASE" ]]; then
+            git push origin "$COMMIT:refs/heads/magpie-plus"
+          fi
+          head=$(git ls-remote origin refs/heads/magpie-plus | cut -f1)
+          [[ "$head" == "$COMMIT" ]]
+          cd "$RUNNER_TEMP/release"
+          title="Magpie Plus · Windows x64 · ${COMMIT:0:12}"
+          cat > notes.md <<EOF
+          **推荐下载 magpie-plus-windows-x64.zip**，解压到单独的目录，保留 .portable 文件，运行 magpie.exe。便携版数据保存在同目录的 data 文件夹。升级前请退出旧程序并保留 data。
+
+          也可单独下载 magpie.exe。没有 .portable 标记时会使用常规 Magpie 数据目录。两个下载包含相同的 Windows x64 程序，均启用独立 Codex 目录，支持网页授权、批量导入空间和共享续期。
+
+          [本版源码](https://github.com/$GITHUB_REPOSITORY/commit/$COMMIT) · [上游版本](https://github.com/yetone/magpie/commit/$UPSTREAM) · [检查记录](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)
+          EOF
+          # Only this workflow's own unfinished draft can be resumed.
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" --json isDraft,targetCommitish > draft.json 2>/dev/null; then
+            jq -e --arg commit "$COMMIT" '.isDraft and .targetCommitish == $commit' draft.json
+          else
+            gh release create "$tag" -R "$GITHUB_REPOSITORY" --target "$COMMIT" \
+              --draft --title "$title" --notes-file notes.md
+          fi
+          gh release upload "$tag" -R "$GITHUB_REPOSITORY" --clobber \
+            magpie.exe magpie-plus-windows-x64.zip SHA256SUMS.txt
+          gh release edit "$tag" -R "$GITHUB_REPOSITORY" --draft=false --latest
+          echo "[Release $tag](https://github.com/$GITHUB_REPOSITORY/releases/tag/$tag)" >> "$GITHUB_STEP_SUMMARY"
