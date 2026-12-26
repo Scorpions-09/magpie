@@ -6336,7 +6336,12 @@ async function loadProvidersNow() {
     backAfterLoad($("#view-" + view));
   // under Routing: drawn when opened (#4652)
   } else if (rtView(view)) { providersBehind = true; markNewPartners(); }
-  else renderProviders();
+  else {
+    renderProviders();
+    if (view === "providers" && !signing && !editing) {
+      import("./accountimport.js").then((m) => m.resumeWorkspaceImport(), statusErr);
+    }
+  }
   renderArchive();
   providersWhileFetching();
   if (view === "providers") loadUpstream();
@@ -12897,7 +12902,9 @@ const importPlugin = (agent) => !/^(factory|codex|claude|antigravity)$/.test(age
 let signing = null;
 // stopSignIn tells the server the sign-in under way is given up
 const stopSignIn = () => { if (signing?.id) api("signin/" + signing.id + "/cancel", {}).catch(() => {}); };
-const signingOpen = () => signing?.state === "waiting" || signing?.state === "installing";
+const signingWaiting = (st) => ["waiting", "installing", "workspaces", "importing_workspaces"].includes(st);
+const signingOpen = () => signingWaiting(signing?.state);
+const workspacePicker = () => signing?.state?.endsWith("workspaces");
 // A sign-in's device code is copied on its own when it first shows (孙悟元
 // on Discord), once a sign-in: Open again, a poll or a code that changes
 // leave the clipboard alone. One that can't be copied stays quiet; the
@@ -12931,7 +12938,7 @@ const hasLogins = (agent) => providers?.providers?.some((p) => p.account?.agent 
 
 async function startSignIn(agent, risky, site, o = {}) {
   const ask = (state) => signAsk({ agent, state, forUser: o.user, picked: o.proxy });
-  if (signingOpen()) api("signin/" + signing.id + "/cancel", {}).catch(() => {});
+  if (signingOpen() && !workspacePicker()) stopSignIn();
   if (signing?.behind) api("signin/" + signing.behind + "/cancel", {}).catch(() => {});
   if (subOf(agent)?.risk && !risky && !o.user && !hasLogins(agent)) {
     return ask("risk");
@@ -13006,29 +13013,6 @@ function signInProxyOf(agent, user) {
   return own || (p?.proxy || "").trim();
 }
 
-// signedIn: a sign-in done — the account opened in the editor.
-async function signedIn(st) {
-  const was = pvIds();
-  signing = null;
-  justAdded = st.user;
-  delete loginUsage[st.agent]; // what was fetched before has nothing on the new account
-  providers = await api("providers?wait=1"); // with its vendor's list (#204)
-  const p = providers.providers.find((x) => x.account?.agent === st.agent);
-  if (p) { editing = p.id; draft = null; adding = false; presetQuery = ""; }
-  renderProviders();
-  if (p) pvMarkAdded(was);
-  const who = (p && st.user && shownText(p, st.user)) || st.user || subOf(st.agent)?.name || st.agent;
-  // signed in but listed nowhere (#155): say so rather than "added"
-  if (!p) status(t("{user} signed in, but magpie can't list it — please report this", { user: who }), "err");
-  // an account listed already is said to be, not added (#413)
-  else if (st.again) status(t("{user} is already listed — its sign-in was renewed", { user: who }), "ok");
-  else if (st.token) status(t("{user} added; requests through magpie use it beside your other accounts", { user: who }), "ok");
-  else status(st.using ? t("Signed in as {user}", { user: who }) : t("{user} added — switch to it any time", { user: who }), "ok");
-  state = await api("state");
-  renderAgents();
-  setTimeout(() => { justAdded = ""; }, 2000);
-}
-
 // startPluginSignIn: as OpenCode's `auth login`: way, questions, then the
 // browser (its code pasted back) or a key.
 async function startPluginSignIn(sub, method, inputs = {}, o = {}) {
@@ -13101,7 +13085,8 @@ async function pluginKey(sub, key) {
   renderProviders();
   try {
     const st = await api("plugin-signin", { provider: sub.pid, method: flow.method, inputs: flow.inputs, key });
-    if (signing?.agent === sub.agent) signedIn(st);
+    const { signedIn } = await import("./signsheets.js");
+    if (signing?.agent === sub.agent) await signedIn(st);
   } catch (e) {
     if (signing?.agent === sub.agent) {
       // a key its own questions asked and the plugin turned away is asked
@@ -13255,7 +13240,7 @@ const startExport = (agent) => signAsk({ agent, state: "export", format: "sub2ap
 // import being read finishes.
 function dropSigningIn(id) {
   const p = typeof id === "string" && provById(id);
-  if (!p?.account || !signing || signing.agent !== p.account.agent || signing.state === "importing") return;
+  if (!p?.account || !signing || signing.agent !== p.account.agent || signing.state === "importing" || workspacePicker()) return;
   if (signing.id) api("signin/" + signing.id + "/cancel", {}).catch(() => {});
   signing = null;
 }
@@ -13283,6 +13268,13 @@ function awayWay(sub, cls = "link") {
   return b;
 }
 function renderSigning(sub) {
+  if (workspacePicker()) {
+    const flow = signing, box = el("div", "signing import workspace-import");
+    import("./accountimport.js").then(({ drawWorkspaces }) => {
+      if (signing === flow) drawWorkspaces(box, flow, { el, t, api, cancel: cancelSignIn });
+    }, statusErr);
+    return box;
+  }
   const box = el("div", "signing" + (signing.state === "failed" ? " failed" : ""));
   const tt = el("span", "tt");
   if (signing.state === "risk" || signing.state === "where") return window.chooseSheet(sub);
@@ -13654,7 +13646,7 @@ function renderAccounts(a, p) {
   const back = ls.find((l) => l.returns && !l.active);
   // the setup-token Claude Code itself uses over its sign-in
   const tokenUsed = ls.find((l) => l.uses);
-  for (const l of ls) {
+  for (const [index, l] of ls.entries()) {
     const on = isOn(l);
     const row = el("div", "acc" + (on ? " in-use" : " off") + (l.user === justAdded ? " new" : ""));
     // Use that switches Claude Code itself
@@ -13707,6 +13699,7 @@ function renderAccounts(a, p) {
     // one line, First or Make first at its right end (the owner, 10-29)
     const line = el("div", "acc-line");
     row.append(line);
+    if (a.agent === "codex") line.append(el("span", "account-number", String(index + 1)));
     line.append(dot, accountNameButton(p, l.user), planChip(accountPlan({ ...l, agent: a.agent, builtin: a.builtin })));
     if (p && on && several) line.append(keyWeight(p, { name: l.user }, wOf(l), weights, "provider/accountweight", { id: p.id, account: l.user }));
     // its own models (#474), when there is another account to send the rest to

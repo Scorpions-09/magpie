@@ -127,6 +127,7 @@ func renewLogins(ctx context.Context, every time.Duration, atOnce int) []Renewal
 		active["claude"] = claudeHeldUser(ls)
 	}
 	out := []Renewal{}
+	groupRenewals := map[string]Renewal{}
 	tried := 0
 	for _, l := range ls {
 		// nor one kept access token only, whose sign-in magpie never renews
@@ -134,6 +135,13 @@ func renewLogins(ctx context.Context, every time.Duration, atOnce int) []Renewal
 			continue
 		}
 		r := Renewal{Agent: l.Agent, User: l.User}
+		owner := codexWorkspaceOwner(l.Auth)
+		if prior, ok := groupRenewals[owner]; ok {
+			r.Renewed, r.Err, r.Lapsed = prior.Renewed, prior.Err, prior.Lapsed
+			noteRenewal(r)
+			out = append(out, r)
+			continue
+		}
 		// a Claude refusal not known to be one is due when its next try
 		// is (claudeRetryDue), which keeps its own wait
 		now := time.Now()
@@ -161,6 +169,9 @@ func renewLogins(ctx context.Context, every time.Duration, atOnce int) []Renewal
 			r.Renewed = true
 		}
 		noteRenewal(r)
+		if owner != "" {
+			groupRenewals[owner] = r
+		}
 		out = append(out, r)
 	}
 	return out

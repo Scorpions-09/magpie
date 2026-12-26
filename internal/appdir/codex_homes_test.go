@@ -7,6 +7,28 @@ import (
 	"testing"
 )
 
+func TestCodexWorkspaceIsolatedHome(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
+	if err := os.MkdirAll(os.Getenv("CODEX_HOME"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(os.Getenv("CODEX_HOME"), "auth.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	previous := isolateCodex
+	t.Cleanup(func() { isolateCodex = previous })
+	isolateCodex = "1"
+	want := []string{filepath.Join(Config(), "codex")}
+	if got := CodexHomesIn(home); !slices.Equal(got, want) {
+		t.Fatalf("local Codex account discovered in isolated build: %v", got)
+	}
+	if got := CodexCatalogHomesIn(home); !slices.Equal(got, want) {
+		t.Fatalf("local Codex directory used for catalog sync: %v", got)
+	}
+}
+
 // The folders Codex is run in with CODEX_HOME set, one account each, are
 // found beside ~/.codex: ~/.codex-work, one folder down in
 // ~/.codex-profiles, and not a folder Codex never signed in or kept a

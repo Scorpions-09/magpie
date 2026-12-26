@@ -97,6 +97,13 @@ var codexReaders = func(at place) []CodexReader {
 // storeCodexVersion reads the Store app's own CLI, not its AppX version
 // A missing or unreadable install stays unknown to the compaction gate
 func storeCodexVersion(root string) string {
+	if bin := storeCodexExecutable(root); bin != "" {
+		return installedVersion(bin)
+	}
+	return ""
+}
+
+func storeCodexExecutable(root string) string {
 	if !filepath.IsAbs(root) {
 		return ""
 	}
@@ -105,7 +112,7 @@ func storeCodexVersion(root string) string {
 		if _, err := os.Stat(bin); errors.Is(err, os.ErrNotExist) {
 			continue
 		}
-		return installedVersion(bin)
+		return bin
 	}
 	return ""
 }

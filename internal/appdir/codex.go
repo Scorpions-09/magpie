@@ -6,6 +6,19 @@ import (
 	"strings"
 )
 
+// A build for browser-only workspace imports can opt out of discovering
+// local Codex profiles with -X github.com/yetone/magpie/internal/appdir.isolateCodex=1.
+// Set the process environment too, so child tools use the same private home.
+var isolateCodex string
+
+func init() {
+	if isolateCodex == "1" {
+		home := CodexHome()
+		_ = os.Setenv("CODEX_HOME", home)
+		_ = os.Setenv("CODEX_SQLITE_HOME", home)
+	}
+}
+
 // CodexHome is the folder Codex CLI keeps its files in: config.toml,
 // auth.json, the model catalog magpie writes, sessions, AGENTS.md and
 // skills. It is $CODEX_HOME when that is set, as codex-rs's find_codex_home
@@ -22,6 +35,9 @@ func CodexHome() string {
 
 // CodexHomeIn is CodexHome with home as the user's home folder.
 func CodexHomeIn(home string) string {
+	if isolateCodex == "1" {
+		return Join(Config(), "codex")
+	}
 	if d := Getenv("CODEX_HOME"); d != "" {
 		return d
 	}
@@ -64,6 +80,9 @@ func CodexCatalogHomesIn(home string) []string {
 func codexHomesIn(home string, accounts bool) []string {
 	main := CodexHomeIn(home)
 	out := []string{main}
+	if isolateCodex == "1" {
+		return out
+	}
 	seen := map[dirKey]bool{keyOf(main): true}
 	add := func(dir string) {
 		if k := keyOf(dir); !seen[k] {

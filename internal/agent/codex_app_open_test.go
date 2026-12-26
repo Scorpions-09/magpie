@@ -2,8 +2,11 @@ package agent
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/yetone/magpie/internal/provider"
 )
 
 // Open the Codex app (Yink88564391 on X): on a Mac it opens the bundle
@@ -42,5 +45,31 @@ func TestOpenCodexApp(t *testing.T) {
 	}
 	if len(launched) != 0 {
 		t.Fatalf("launched %v off Windows", launched)
+	}
+}
+
+func TestCodexWorkspaceHelperUsesOfficialWindowsPackage(t *testing.T) {
+	const official = "OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0"
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "app", "resources", "codex.exe")
+	if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bin, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldList, oldRoot := windowsStorePackages, windowsStorePackageRoot
+	t.Cleanup(func() { windowsStorePackages, windowsStorePackageRoot = oldList, oldRoot })
+	windowsStorePackages = func() []string {
+		return []string{"OpenAI.Codex_99.0.0.0_x64__wrong-publisher", official}
+	}
+	windowsStorePackageRoot = func(pkg string) string {
+		if pkg != official {
+			t.Fatalf("read the package root for %q", pkg)
+		}
+		return dir
+	}
+	if got := provider.CodexWorkspaceAppExecutable(); got != bin {
+		t.Fatalf("workspace helper = %q, want %q", got, bin)
 	}
 }

@@ -283,6 +283,9 @@ func savedTokenInHand(agent, user string) (tok, accountID string, ok bool) {
 	if json.Unmarshal(ls[i].Auth, &a) != nil || !codexTokenGood(a.Tokens.AccessToken) {
 		return "", "", false
 	}
+	if codexManagedWorkspaceOwner(a) != "" && !codexWorkspaceToken(a.Tokens.AccessToken, codexGrantUser(a), codexAccountID(a)) {
+		return "", "", false
+	}
 	if _, held := heldByCodex(ls[i]); held || codexHeldIn(ls[i]) != "" {
 		return "", "", false
 	}
@@ -307,6 +310,9 @@ func renewSaved(ctx context.Context, agent, user string, force bool, stale strin
 	}
 	if l == nil {
 		return "", "", fmt.Errorf("no saved %s account %q", agent, user)
+	}
+	if owner := codexWorkspaceOwner(l.Auth); agent == "codex" && owner != "" {
+		return renewCodexWorkspace(ctx, *l, owner, force, stale)
 	}
 	var live savedLogin
 	held := false

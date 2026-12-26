@@ -90,8 +90,9 @@ type SignInState struct {
 	Using        bool   `json:"using,omitempty"` // the agent was signed in to it too
 	// Again is an account listed already: its sign-in was renewed rather
 	// than a new account added (#413)
-	Again bool   `json:"again,omitempty"`
-	Error string `json:"error,omitempty"`
+	Again      bool             `json:"again,omitempty"`
+	Error      string           `json:"error,omitempty"`
+	Workspaces []CodexWorkspace `json:"workspaces,omitempty"`
 	// CallbackBlocked says why the port the browser is sent back to
 	// couldn't be opened: "reserved" (Windows keeps it for Hyper-V, WSL or
 	// Docker) or "busy" (another program has it). The sign-in goes on
@@ -156,7 +157,9 @@ type signInFlow struct {
 	// user is the account signed in to again, "" for a new one
 	user string
 	// away is a sign-in for a browser on another computer (SignInOptions)
-	away bool
+	away               bool
+	discoverWorkspaces bool
+	workspaceLogin     savedLogin
 }
 
 // SignInOptions are a sign-in's choices beyond its subscription.
@@ -173,7 +176,8 @@ type SignInOptions struct {
 	// one is given the link whose page shows a code to paste back, not the
 	// one that ends on this machine's listener, which that computer can't
 	// reach
-	Away bool
+	Away               bool
+	DiscoverWorkspaces bool // offer workspace selection after a new Codex browser sign-in
 }
 
 // via is ctx for the sign-in's requests: through its proxy, so the vendor
@@ -274,7 +278,13 @@ func StartSignInWith(agent string, o SignInOptions) (SignInState, error) {
 	if PluginServes(agent) {
 		return SignInState{}, fmt.Errorf("%s runs on its plugin: sign in through the plugin (magpie plugin login %s)", agent, agent)
 	}
-	s := &signInFlow{verifier: randomToken(48), state: randomToken(24), done: make(chan struct{}), site: site, away: o.Away}
+	if agent == "codex" && site != CodexDeviceSite && o.User == "" && o.DiscoverWorkspaces {
+		if st, ok := CodexWorkspaceImport(); ok {
+			return st, nil
+		}
+	}
+	s := &signInFlow{verifier: randomToken(48), state: randomToken(24), done: make(chan struct{}), site: site, away: o.Away,
+		discoverWorkspaces: agent == "codex" && site != CodexDeviceSite && o.User == "" && o.DiscoverWorkspaces}
 	if err := s.pickProxy(agent, o); err != nil {
 		return SignInState{}, err
 	}
@@ -296,7 +306,7 @@ func StartSignInWith(agent string, o SignInOptions) (SignInState, error) {
 		select {
 		case <-s.done:
 		case <-time.After(timeout):
-			s.finish(SignInState{State: "failed", Error: "the sign-in timed out; start it again"})
+			s.finish(SignInState{State: "browser_timeout"})
 		}
 	}()
 
@@ -551,7 +561,11 @@ func (s *signInFlow) pastedCallback(raw string) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	timeout := time.Minute
+	if s.discoverWorkspaces {
+		timeout += workspaceDiscoveryTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+u.Host+u.RequestURI(), nil)
 	if err != nil {
@@ -568,6 +582,9 @@ func (s *signInFlow) pastedCallback(raw string) error {
 			return errors.New(st.Error)
 		}
 		return errors.New("that address didn't finish the sign-in; start it again")
+	}
+	if st := s.status(); s.discoverWorkspaces && (st.State == "waiting" || st.State == "workspaces" || st.State == "importing_workspaces") {
+		return nil
 	}
 	select {
 	case <-s.done:
@@ -696,17 +713,25 @@ func (s *signInFlow) status() SignInState {
 // window, seeing it done, finds the account listed.
 func (s *signInFlow) finish(out SignInState) bool {
 	s.mu.Lock()
+	if out.State == "browser_timeout" {
+		if workspaceImportState(s.st.State) {
+			s.mu.Unlock()
+			return false
+		}
+		out = SignInState{State: "failed", Error: "the sign-in timed out; start it again"}
+	}
 	if s.finished || s.kept && out.State == "canceled" {
 		s.mu.Unlock()
 		return false
 	}
 	s.finished = true
+	s.workspaceLogin = savedLogin{}
 	if out.State == "done" {
 		agent, proxy, chosen := s.st.Agent, s.proxy, s.chosen
 		s.mu.Unlock()
 		// signing in again brings back an account removed from magpie
 		_ = ShowAccount(agent)
-		if chosen {
+		if chosen && len(out.Workspaces) == 0 {
 			// the proxy picked for it is the account's from now on
 			if err := keepSignInProxy(agent, out.User, proxy); err != nil {
 				out.Error = "signed in, but its proxy wasn't kept: " + err.Error()
@@ -787,6 +812,15 @@ func (s *signInFlow) callback(w http.ResponseWriter, r *http.Request) {
 	l, err := s.exchange(ctx, q.Get("code"))
 	traded := err == nil
 	if err == nil {
+		if _, workspace := codexWho(l.Auth); s.discoverWorkspaces && workspace != "" {
+			// A cold Codex app-server can take most of the code exchange's
+			// deadline to start. Give discovery its own time after the trade.
+			discovery, stop := context.WithTimeout(s.via(r.Context()), workspaceDiscoveryTimeout)
+			defer stop()
+			s.offerCodexWorkspaces(discovery, l)
+			signInPage(w, true, "You're signed in", "Return to magpie to add your Codex workspaces.")
+			return
+		}
 		var using bool
 		if err = keepLogin(ctx, func() (err error) { using, err = addLoginNamed(&l); return err }); err == nil {
 			s.finish(SignInState{State: "done", User: l.User, Plan: l.Plan, Using: using})
