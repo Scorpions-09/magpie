@@ -1,0 +1,148 @@
+name: Sync magpie-plus
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-magpie-plus
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'Scorpions-09/magpie' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    outputs:
+      changed: ${{ steps.merge.outputs.changed }}
+      base: ${{ steps.merge.outputs.base }}
+      upstream: ${{ steps.merge.outputs.upstream }}
+      tree: ${{ steps.merge.outputs.tree }}
+    steps:
+      - name: Prepare the merge without publishing it
+        id: merge
+        shell: bash
+        run: &prepare |
+          set -euo pipefail
+          git clone --quiet --filter=blob:none --single-branch --no-tags --no-checkout \
+            --branch magpie-plus https://github.com/Scorpions-09/magpie.git .
+          git fetch --quiet --no-tags https://github.com/yetone/magpie.git refs/heads/main
+          base=$(git rev-parse HEAD)
+          upstream=$(git rev-parse FETCH_HEAD)
+          # Upstream can advance while tests run. Publish the tested commit
+          # if still in its history and pick up newer work on the next tick.
+          if [[ -n "${VERIFIED_UPSTREAM:-}" ]]; then
+            git merge-base --is-ancestor "$VERIFIED_UPSTREAM" "$upstream"
+            upstream=$VERIFIED_UPSTREAM
+          fi
+          echo "magpie-plus $base / yetone:main $upstream" >> "$GITHUB_STEP_SUMMARY"
+          git merge-base --is-ancestor 67b3e41c0f387cab9641013afa5bcc14a955a72f "$base" || {
+            echo "::error::The multi-workspace commit is missing from magpie-plus."
+            exit 1
+          }
+          if git merge-base --is-ancestor "$upstream" "$base"; then
+            echo "Already up to date." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git checkout --quiet --detach "$base"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          # A fork owns its Actions workflows. Never import new upstream jobs or
+          # grant an upstream workflow access to this repository's credentials.
+          git merge --no-ff --no-commit "$upstream" || {
+            test -f .git/MERGE_HEAD || exit 1
+          }
+          git restore --source="$base" --staged --worktree -- .github/workflows
+          if [[ -n "$(git ls-files -u)" ]]; then
+            echo "::error::Merge conflict. magpie-plus has not been changed."
+            git diff --name-only --diff-filter=U | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          tree=$(git write-tree)
+          printf 'changed=true\nbase=%s\nupstream=%s\ntree=%s\n' "$base" "$upstream" "$tree" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-go@v5
+        if: steps.merge.outputs.changed == 'true'
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Test browser authorization, imports, isolation and shared renewal
+        if: steps.merge.outputs.changed == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -mod=readonly -tags nogui -count=1 -v ./internal/appdir ./internal/provider ./internal/agent \
+            -run '^TestCodexWorkspace' | tee "$RUNNER_TEMP/workspaces.log"
+          # A renamed or deleted test must not silently turn this check green.
+          for name in IsolatedHome BrowserSignInImportsAndRetries Environment CachedTokenScope \
+              ScheduledRenewal RenewalsShareRotation RenewalPreservesTheLiveWorkspace; do
+            grep -Fq -- "--- PASS: TestCodexWorkspace$name (" "$RUNNER_TEMP/workspaces.log"
+          done
+
+      - uses: actions/setup-node@v4
+        if: steps.merge.outputs.changed == 'true'
+        with:
+          node-version: '24'
+
+      - name: Check the one-click picker and retry flow in English and Chinese
+        if: steps.merge.outputs.changed == 'true'
+        env:
+          BROWSER: chromium
+          PLAYWRIGHT_CHANNEL: chrome
+        run: |
+          npm install --ignore-scripts --no-audit --no-fund --prefix "$RUNNER_TEMP/ui" playwright@1.66.1
+          grep -Fq 'Import all workspaces' internal/gui/tests/signin-paste-codex.test.cjs
+          NODE_PATH="$RUNNER_TEMP/ui/node_modules" node --test internal/gui/tests/signin-paste-codex.test.cjs
+
+      - name: Build the isolated Windows edition
+        if: steps.merge.outputs.changed == 'true'
+        env:
+          GOOS: windows
+          GOARCH: amd64
+          CGO_ENABLED: '0'
+        run: |
+          go build -mod=readonly -tags production,grpcnotrace \
+            -ldflags '-s -w -H windowsgui -X github.com/yetone/magpie/internal/appdir.isolateCodex=1' \
+            -o "$RUNNER_TEMP/magpie.exe" .
+
+  publish:
+    needs: verify
+    if: needs.verify.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      # Fresh runner. Never execute the candidate's programs with a write token.
+      - name: Recreate the merge from the remote branches
+        id: merge
+        shell: bash
+        env:
+          VERIFIED_UPSTREAM: ${{ needs.verify.outputs.upstream }}
+        run: *prepare
+
+      - name: Publish only the verified tree
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ needs.verify.outputs.base }}
+          UPSTREAM: ${{ needs.verify.outputs.upstream }}
+          TREE: ${{ needs.verify.outputs.tree }}
+          ACTUAL_BASE: ${{ steps.merge.outputs.base }}
+          ACTUAL_UPSTREAM: ${{ steps.merge.outputs.upstream }}
+          ACTUAL_TREE: ${{ steps.merge.outputs.tree }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$BASE" != "$ACTUAL_BASE" || "$UPSTREAM" != "$ACTUAL_UPSTREAM" || "$TREE" != "$ACTUAL_TREE" ]]; then
+            echo "::error::Branches changed during testing. Retry on the next run."
+            exit 1
+          fi
+          commit=$(git commit-tree "$TREE" -p "$BASE" -p "$UPSTREAM" -m "Merge yetone/magpie@${UPSTREAM:0:12} into magpie-plus")
+          gh auth setup-git --hostname github.com
+          git push origin "$commit:refs/heads/magpie-plus"
+          echo "Published [$commit](https://github.com/Scorpions-09/magpie/commit/$commit)" >> "$GITHUB_STEP_SUMMARY"
